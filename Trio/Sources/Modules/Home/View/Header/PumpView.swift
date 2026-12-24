@@ -126,6 +126,7 @@ struct PumpView: View {
                 .font(date.timeIntervalSince(timerDate) > 0 ? .callout : .subheadline)
                 .fontWeight(.bold)
                 .fontDesign(.rounded)
+                .foregroundStyle(timerTextColor)
                 .lineLimit(2)
                 .multilineTextAlignment(.leading)
                 .frame(
@@ -226,6 +227,24 @@ struct PumpView: View {
         default:
             return Color.insulin
         }
+    }
+
+    /// Same colors as the Dexcom sensor countdown under the glucose bobble, with a shorter warning window:
+    /// green, orange in the last 8 hours, red once expired (grace period included).
+    private var timerTextColor: Color {
+        guard let expiresAt = expiresAtDate else {
+            return SensorStatusTagTheme.secondary.textColor
+        }
+
+        let time = expiresAt.timeIntervalSince(timerDate)
+
+        if time <= 0 {
+            return SensorStatusTagTheme.red.textColor
+        }
+        if time < TimeInterval.hours(8) {
+            return SensorStatusTagTheme.orange.textColor
+        }
+        return SensorStatusTagTheme.green.textColor
     }
 
     private var timerColor: Color {
