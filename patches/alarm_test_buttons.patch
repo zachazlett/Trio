@@ -193,10 +193,10 @@ index 00000000..785ad261
 +}
 diff --git a/Trio/Sources/Modules/AlarmTest/View/AlarmTestSection.swift b/Trio/Sources/Modules/AlarmTest/View/AlarmTestSection.swift
 new file mode 100644
-index 00000000..548ca9b7
+index 00000000..e38ea50f
 --- /dev/null
 +++ b/Trio/Sources/Modules/AlarmTest/View/AlarmTestSection.swift
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,120 @@
 +import SwiftUI
 +
 +/// Drop-in test buttons for any `Form` or `List`:
@@ -210,6 +210,13 @@ index 00000000..548ca9b7
 +
 +    @ObservedObject private var tester = AlarmTester.shared
 +    @State private var selectedID: UUID?
++    /// The test waiting for Start or Cancel in the pop-up.
++    @State private var pendingTest: PendingTest?
++
++    private enum PendingTest {
++        case now
++        case delayed
++    }
 +
 +    init(alarm: GlucoseAlert) {
 +        alarms = [alarm]
@@ -250,14 +257,30 @@ index 00000000..548ca9b7
 +    @ViewBuilder private func buttons(for alarm: GlucoseAlert) -> some View {
 +        switch tester.phase {
 +        case .idle:
-+            Button { tester.testNow(alarm) } label: {
++            Button { pendingTest = .now } label: {
 +                Label("Test Now", systemImage: "bell.and.waves.left.and.right")
 +            }
 +            .disabled(tester.blockReason(for: alarm) != nil)
-+            Button { tester.testAfterDelay(alarm) } label: {
++            .alert("Test Your Focus Settings", isPresented: isPending(.now)) {
++                Button("Cancel", role: .cancel) {}
++                Button("Start") { tester.testNow(alarm) }
++            } message: {
++                Text(
++                    "A Focus can silence alarms. Repeat this test with every Focus you use, such as Do Not Disturb, Sleep and Driving. Turn one on, then tap Start."
++                )
++            }
++            Button { pendingTest = .delayed } label: {
 +                Label("Test in \(AlarmTester.delaySeconds) Seconds", systemImage: "lock.iphone")
 +            }
 +            .disabled(tester.blockReason(for: alarm) != nil)
++            .alert("Test Your Focus Settings", isPresented: isPending(.delayed)) {
++                Button("Cancel", role: .cancel) {}
++                Button("Start") { tester.testAfterDelay(alarm) }
++            } message: {
++                Text(
++                    "A Focus can silence alarms. Repeat this test with every Focus you use, such as Do Not Disturb, Sleep and Driving. Turn one on, tap Start, then lock your phone. The alarm fires after \(AlarmTester.delaySeconds) seconds."
++                )
++            }
 +        case let .countdown(secondsLeft):
 +            Button(role: .cancel) { tester.stop() } label: {
 +                Label("Cancel Test (\(secondsLeft))", systemImage: "xmark.circle")
@@ -267,6 +290,13 @@ index 00000000..548ca9b7
 +                Label("Stop Test", systemImage: "stop.circle")
 +            }
 +        }
++    }
++
++    private func isPending(_ test: PendingTest) -> Binding<Bool> {
++        Binding(
++            get: { pendingTest == test },
++            set: { if !$0 { pendingTest = nil } }
++        )
 +    }
 +
 +    private func footer(for alarm: GlucoseAlert) -> some View {
