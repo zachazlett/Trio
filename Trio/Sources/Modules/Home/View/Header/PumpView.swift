@@ -151,7 +151,7 @@ struct PumpView: View {
         guard graceRemaining > 0 else {
             return String(localized: "Replace pod", comment: "View/Header when pod expired")
         }
-        return String(localized: "Grace", comment: "View/Header above the remaining grace period of an expired pod")
+        return String(localized: "Grace Period", comment: "View/Header above the remaining grace period of an expired pod")
             + "\n" + Duration.seconds(graceRemaining).formattedTimeSpan(.largestTwoUnits)
     }
 
