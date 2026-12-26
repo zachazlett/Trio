@@ -1,0 +1,202 @@
+diff --git a/Trio/Sources/Modules/Home/View/HomeRootView+ReturnHome.swift b/Trio/Sources/Modules/Home/View/HomeRootView+ReturnHome.swift
+new file mode 100644
+index 0000000..cf7d72c
+--- /dev/null
++++ b/Trio/Sources/Modules/Home/View/HomeRootView+ReturnHome.swift
+@@ -0,0 +1,105 @@
++import LoopKitUI
++import SwiftUI
++import UIKit
++
++/// Returns Trio to the Home Screen when it is reopened after a while away.
++enum ReturnHome {
++    /// How long Trio has to be in the background before reopening it goes back Home.
++    static let delay: TimeInterval = 5 * 60
++
++    static func isDue(leftAt: Date?, now: Date = Date()) -> Bool {
++        guard let leftAt else { return false }
++        return now.timeIntervalSince(leftAt) >= delay
++    }
++
++    /// Whether a pump, CGM or service screen is open. These can be in the middle of
++    /// a pod change or a sensor pairing, so they are never closed for the user.
++    /// LoopKit has every such screen conform to `CompletionNotifying`.
++    @MainActor static var isDeviceScreenOpen: Bool {
++        var pending = UIApplication.shared.connectedScenes
++            .compactMap { $0 as? UIWindowScene }
++            .flatMap(\.windows)
++            .compactMap(\.rootViewController)
++        var visited = Set<ObjectIdentifier>()
++        while let controller = pending.popLast() {
++            guard visited.insert(ObjectIdentifier(controller)).inserted else { continue }
++            if controller is CompletionNotifying { return true }
++            pending.append(contentsOf: controller.children)
++            if let presented = controller.presentedViewController { pending.append(presented) }
++        }
++        return false
++    }
++}
++
++private struct ReturnHomeModifier: ViewModifier {
++    let router: Router
++    let action: (_ closeMainModal: Bool) -> Void
++
++    @State private var leftAt: Date?
++    @State private var modalWhenLeft: Screen?
++
++    func body(content: Content) -> some View {
++        content
++            .onReceive(
++                Foundation.NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
++            ) { _ in
++                leftAt = Date()
++                modalWhenLeft = router.mainModalScreen.value
++            }
++            .onReceive(
++                Foundation.NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)
++            ) { _ in
++                let isDue = ReturnHome.isDue(leftAt: leftAt)
++                leftAt = nil
++                guard isDue, !ReturnHome.isDeviceScreenOpen else { return }
++                // A shortcut may have just opened a page; close only the one that was left open.
++                let currentModal = router.mainModalScreen.value
++                action(currentModal != nil && currentModal == modalWhenLeft)
++            }
++    }
++}
++
++extension View {
++    func returnsHomeAfterTimeAway(router: Router, action: @escaping (_ closeMainModal: Bool) -> Void) -> some View {
++        modifier(ReturnHomeModifier(router: router, action: action))
++    }
++}
++
++extension Home.RootView {
++    /// Closes whatever was left open and selects the Home tab. Nothing is saved or
++    /// sent: it is the same as the user cancelling each page.
++    func returnHome(closeMainModal: Bool) {
++        // No animation: the app should simply reopen on Home.
++        var transaction = Transaction()
++        transaction.disablesAnimations = true
++        withTransaction(transaction) {
++            if closeMainModal {
++                state.hideModal()
++            }
++
++            showSnoozeSheet = false
++            showManualGlucose = false
++            showReleaseNotes = false
++            showPumpSelection = false
++            showCGMSelection = false
++            showQuickPickTreatmentsPicker = false
++            showQuickPickTreatmentsNoHistory = false
++            state.isLoopStatusPresented = false
++            state.isLegendPresented = false
++            state.shouldDisplayCGMSetupSheet = false
++
++            showCancelAlert = false
++            showCancelConfirmDialog = false
++            isConfirmStopOverridePresented = false
++            isConfirmStopTempTargetShown = false
++
++            // On Home already: leave the other tabs alone.
++            if selectedTab != 0 {
++                selectedTab = 0
++                settingsPath = NavigationPath()
++                // A new identity closes any page or sheet left open in the other tabs.
++                tabResetID = UUID()
++            }
++        }
++    }
++}
+diff --git a/Trio/Sources/Modules/Home/View/HomeRootView.swift b/Trio/Sources/Modules/Home/View/HomeRootView.swift
+index 7deb45e..8a06bac 100644
+--- a/Trio/Sources/Modules/Home/View/HomeRootView.swift
++++ b/Trio/Sources/Modules/Home/View/HomeRootView.swift
+@@ -25,6 +25,8 @@ extension Home {
+         @State var isMenuPresented = false
+         @State var showTreatments = false
+         @State var selectedTab: Int = 0
++        /// Identity of the History, Adjustments and Settings tabs; a new value resets them (see `returnHome`).
++        @State var tabResetID = UUID()
+         static let treatmentTabTag = 4
+         @State var showQuickPickTreatmentsPicker = false
+         @State var showQuickPickTreatmentsNoHistory = false
+@@ -406,6 +408,7 @@ extension Home {
+                         .badge(carbsRequiredBadge).tag(0)
+ 
+                     NavigationStack { History.RootView(resolver: resolver) }
++                        .id(tabResetID)
+                         .tabItem { Label("", systemImage: historySFSymbol).accessibilityLabel(Text("History")) }.tag(1)
+ 
+                     Spacer()
+@@ -419,6 +422,7 @@ extension Home {
+                         .tag(RootView.treatmentTabTag)
+ 
+                     NavigationStack { Adjustments.RootView(resolver: resolver) }
++                        .id(tabResetID)
+                         .tabItem {
+                             Label(
+                                 "",
+@@ -427,6 +431,7 @@ extension Home {
+ 
+                     NavigationStack(path: self.$settingsPath) {
+                         Settings.RootView(resolver: resolver) }
++                        .id(tabResetID)
+                         .environment(settingsSearchHighlight)
+                         .tabItem { Label(
+                             "",
+@@ -562,11 +567,13 @@ extension Home {
+                         .badge(carbsRequiredBadge).tag(0)
+ 
+                     NavigationStack { History.RootView(resolver: resolver) }
++                        .id(tabResetID)
+                         .tabItem { Label("History", systemImage: historySFSymbol) }.tag(1)
+ 
+                     Spacer()
+ 
+                     NavigationStack { Adjustments.RootView(resolver: resolver) }
++                        .id(tabResetID)
+                         .tabItem {
+                             Label(
+                                 "Adjustments",
+@@ -575,6 +582,7 @@ extension Home {
+ 
+                     NavigationStack(path: self.$settingsPath) {
+                         Settings.RootView(resolver: resolver) }
++                        .id(tabResetID)
+                         .environment(settingsSearchHighlight)
+                         .tabItem { Label(
+                             "Settings",
+@@ -601,6 +609,7 @@ extension Home {
+                     CustomProgressView(text: String(localized: "Updating IOB...", comment: "Progress text when updating IOB"))
+                 }
+             }
++            .returnsHomeAfterTimeAway(router: router, action: returnHome)
+             .sheet(isPresented: $showQuickPickTreatmentsPicker) {
+                 QuickPickTreatmentsView(
+                     bolusSuggestions: state.quickPickBolusSuggestions,
+diff --git a/TrioTests/ReturnHomeTests.swift b/TrioTests/ReturnHomeTests.swift
+new file mode 100644
+index 0000000..c581e28
+--- /dev/null
++++ b/TrioTests/ReturnHomeTests.swift
+@@ -0,0 +1,18 @@
++import Foundation
++import Testing
++
++@testable import Trio
++
++@Suite("Return Home after time away") struct ReturnHomeTests {
++    private let now = Date()
++
++    @Test("Not due before 5 minutes, due from 5 minutes on") func delay() {
++        #expect(!ReturnHome.isDue(leftAt: now.addingTimeInterval(-299), now: now))
++        #expect(ReturnHome.isDue(leftAt: now.addingTimeInterval(-300), now: now))
++        #expect(ReturnHome.isDue(leftAt: now.addingTimeInterval(-3600), now: now))
++    }
++
++    @Test("Never due when Trio was not in the background") func notLeft() {
++        #expect(!ReturnHome.isDue(leftAt: nil, now: now))
++    }
++}

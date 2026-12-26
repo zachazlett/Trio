@@ -13,10 +13,6 @@ struct PumpView: View {
 
     let NORMAL_PATCH_AGE = TimeInterval.hours(80)
 
-    /// Time between `expiresAtDate` and the pump's hard stop.
-    /// 8 hours for both Omnipod (72h + 8h) and Medtrum (lifespan + 8h).
-    let GRACE_PERIOD = TimeInterval.hours(8)
-
     private var hourglassIcon: String {
         if activatedAtDate != nil { return "hourglass.badge.plus" }
         guard let expiration = expiresAtDate else { return "hourglass" }
@@ -126,11 +122,10 @@ struct PumpView: View {
                 .font(date.timeIntervalSince(timerDate) > 0 ? .callout : .subheadline)
                 .fontWeight(.bold)
                 .fontDesign(.rounded)
-                .foregroundStyle(timerTextColor)
                 .lineLimit(2)
                 .multilineTextAlignment(.leading)
                 .frame(
-                    // Narrow frame so "Replace pod" wraps to 2 lines; the grace countdown has its own line break.
+                    // Narrow frame so "Replace pod" wraps to 2 lines.
                     maxWidth: date.timeIntervalSince(timerDate) > 0 ? .infinity : 80,
                     alignment: .leading
                 )
@@ -143,30 +138,18 @@ struct PumpView: View {
     }
 
     private func remainingTimeString(time: TimeInterval) -> String {
-        if time > 0 {
-            return Duration.seconds(time).formattedTimeSpan(.largestTwoUnits)
-        }
-
-        let graceRemaining = time + GRACE_PERIOD
-        guard graceRemaining > 0 else {
+        guard time > 0 else {
             return String(localized: "Replace pod", comment: "View/Header when pod expired")
         }
-        return String(localized: "Grace", comment: "View/Header above the remaining grace period of an expired pod")
-            + "\n" + Duration.seconds(graceRemaining).formattedTimeSpan(.largestTwoUnits)
+        return Duration.seconds(time).formattedTimeSpan(.largestTwoUnits)
     }
 
     /// Spoken remaining pod time, so VoiceOver doesn't read the compact "m" as "meters".
     private func remainingTimeStringAccessible(time: TimeInterval) -> String {
-        if time > 0 {
-            return Duration.seconds(time).formattedSpokenTimeSpan(.largestTwoUnits)
-        }
-
-        let graceRemaining = time + GRACE_PERIOD
-        guard graceRemaining > 0 else {
+        guard time > 0 else {
             return String(localized: "Replace pod", comment: "View/Header when pod expired")
         }
-        return String(localized: "Expired, grace period remaining", comment: "Accessibility: expired pod, followed by a duration")
-            + ": " + Duration.seconds(graceRemaining).formattedSpokenTimeSpan(.largestTwoUnits)
+        return Duration.seconds(time).formattedSpokenTimeSpan(.largestTwoUnits)
     }
 
     /// Reservoir amount plus a spoken severity word, so the color-coded low state is not lost.
@@ -227,24 +210,6 @@ struct PumpView: View {
         default:
             return Color.insulin
         }
-    }
-
-    /// Same colors as the Dexcom sensor countdown under the glucose bobble, with a shorter warning window:
-    /// green, orange in the last 8 hours, red once expired (grace period included).
-    private var timerTextColor: Color {
-        guard let expiresAt = expiresAtDate else {
-            return SensorStatusTagTheme.secondary.textColor
-        }
-
-        let time = expiresAt.timeIntervalSince(timerDate)
-
-        if time <= 0 {
-            return SensorStatusTagTheme.red.textColor
-        }
-        if time < TimeInterval.hours(8) {
-            return SensorStatusTagTheme.orange.textColor
-        }
-        return SensorStatusTagTheme.green.textColor
     }
 
     private var timerColor: Color {
