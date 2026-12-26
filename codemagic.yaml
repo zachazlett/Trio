@@ -58,9 +58,22 @@ workflows:
           #!/usr/bin/env bash
           set -euo pipefail
           cd "$CM_BUILD_DIR"
-          if ls ./patches/* > /dev/null 2>&1; then
-            git apply ./patches/* --allow-empty -v --whitespace=fix
-          fi
+          # Same rules as .github/workflows/build_trio.yml: one at a time in name order,
+          # skip a patch that is already in the code, stop and name one that does not fit.
+          shopt -s nullglob
+          for patch in ./patches/*.patch ./patches/*.diff; do
+            name=$(basename "$patch")
+            if git apply --check --whitespace=fix "$patch" 2> /dev/null; then
+              git apply --whitespace=fix "$patch"
+              echo "Applied $name"
+            elif git apply --check --reverse --whitespace=fix "$patch" 2> /dev/null; then
+              echo "WARNING: $name is already in the code, so it was skipped."
+            else
+              git apply --check --whitespace=fix "$patch" || true
+              echo "ERROR: $name does not apply to this version of Trio. Update it or remove it from the patches folder, then build again."
+              exit 1
+            fi
+          done
       - name: Build and sign Trio
         script: |
           #!/usr/bin/env bash
