@@ -1,9 +1,14 @@
 name: 4. Build Trio
-run-name: Build Trio (${{ github.ref_name }})
+run-name: Build Trio (${{ github.ref_name }})${{ inputs.retry > 0 && format(' retry {0}', inputs.retry) || '' }}
 on:
   # No schedule: GitHub disables scheduled build workflows in forks. Start by hand.
   # workflow_call and run_type "weekly" are kept for a future scheduled caller.
   workflow_dispatch:
+    inputs:
+      retry:
+        description: "Leave at 0. Counts automatic retries when GitHub has no runner available."
+        type: number
+        default: 0
   workflow_call:
     inputs:
       run_type:
@@ -424,10 +429,62 @@ jobs:
     uses: ./.github/workflows/validate_secrets.yml
     secrets: inherit
 
+  # GitHub sometimes has no runner free, and the job never starts. A run cannot
+  # re-run itself while it is in progress, so start a new run and pass the count on.
+  # Any other failure, such as a compile or certificate error, is not retried.
+  retry_missing_runner:
+    name: Retry when no runner was available
+    needs: [check_status, build]
+    if: always() && github.event_name == 'workflow_dispatch' && (contains(needs.*.result, 'abandoned') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'failure'))
+    runs-on: ubuntu-26.04
+    permissions:
+      actions: write
+      checks: read
+    outputs:
+      started: ${{ steps.retry.outputs.started }}
+    steps:
+      - name: Start the build again
+        id: retry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          RETRY: ${{ inputs.retry || 0 }}
+          MAX_RETRIES: 10
+          WAIT_SECONDS: 60
+        run: |
+          # Same check as .github/actions/explain-missing-runner
+          ids=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs" --paginate \
+            --jq '.jobs[] | select(.conclusion == "cancelled" and (.runner_id // 0) == 0) | .id')
+          no_runner=false
+          for id in $ids; do
+            messages=$(gh api "repos/$REPO/check-runs/$id/annotations" --jq '.[].message')
+            if [[ $messages == *"was not acquired by Runner"* ]]; then
+              no_runner=true
+            fi
+          done
+
+          if [ "$no_runner" != "true" ]; then
+            echo "No job was left without a runner, so the build is not retried."
+            exit 0
+          fi
+          if [ "$RETRY" -ge "$MAX_RETRIES" ]; then
+            echo "::warning::GitHub still had no runner available after $MAX_RETRIES retries. Giving up."
+            exit 0
+          fi
+
+          next=$((RETRY + 1))
+          sleep "$WAIT_SECONDS"
+          gh workflow run build_trio.yml --repo "$REPO" --ref "$REF_NAME" -f retry="$next"
+          echo "started=true" >> "$GITHUB_OUTPUT"
+          echo "GitHub had no runner available. Started retry $next of $MAX_RETRIES as a new run." | tee -a "$GITHUB_STEP_SUMMARY"
+
   missing_runner:
     name: Explain a missing runner
-    needs: [build, validate]
-    if: always() && (contains(needs.*.result, 'abandoned') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'failure'))
+    needs: [build, validate, retry_missing_runner]
+    if: always() && needs.retry_missing_runner.outputs.started != 'true' && (contains(needs.*.result, 'abandoned') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'failure'))
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout the explanation action
