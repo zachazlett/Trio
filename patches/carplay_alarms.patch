@@ -1,0 +1,183 @@
+diff --git a/Trio/Sources/Services/Alerts/CarAlarmAudio.swift b/Trio/Sources/Services/Alerts/CarAlarmAudio.swift
+new file mode 100644
+index 0000000..960c783
+--- /dev/null
++++ b/Trio/Sources/Services/Alerts/CarAlarmAudio.swift
+@@ -0,0 +1,46 @@
++import AVFoundation
++import Foundation
++import LoopKit
++
++/// Decides when Trio plays an alarm itself because the phone is connected to CarPlay.
++///
++/// While CarPlay is connected, iOS mutes the notification sounds of apps that are
++/// not CarPlay apps, with or without a Focus. Audio that Trio plays itself still
++/// goes to the car, so alarms are played with `CriticalAlertAudioPlayer` as well.
++/// This only ever adds sound: the notification, banner and AlarmKit alarm are unchanged.
++enum CarAlarmAudio {
++    enum Plan: Equatable {
++        case none
++        case once
++        /// AlarmKit is about to ring and can interrupt Trio's audio, so play before and after it.
++        case beforeAndAfterSystemAlarm
++    }
++
++    static func plan(
++        level: Alert.InterruptionLevel,
++        hasSound: Bool,
++        muted: Bool,
++        alarmKitAvailable: Bool
++    ) -> Plan {
++        // `hasSound` is the alarm's own Play Sound setting.
++        guard hasSound, !muted else { return .none }
++        switch level {
++        case .critical:
++            // Without AlarmKit the audio fallback already plays, and reaches the car.
++            return alarmKitAvailable ? .beforeAndAfterSystemAlarm : .none
++        case .timeSensitive:
++            return .once
++        case .active:
++            return .none
++        }
++    }
++
++    /// Reads the audio route off the main thread, because the call can block.
++    static func isConnected() async -> Bool {
++        await Task.detached(priority: .userInitiated) {
++            let ports = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType)
++            debug(.alerts, "Alarm audio route: \(ports.map(\.rawValue).joined(separator: ", "))")
++            return ports.contains(.carAudio)
++        }.value
++    }
++}
+diff --git a/Trio/Sources/Services/Alerts/CriticalAlertAlarmScheduler.swift b/Trio/Sources/Services/Alerts/CriticalAlertAlarmScheduler.swift
+index f7ab3b2..4abe061 100644
+--- a/Trio/Sources/Services/Alerts/CriticalAlertAlarmScheduler.swift
++++ b/Trio/Sources/Services/Alerts/CriticalAlertAlarmScheduler.swift
+@@ -61,7 +61,7 @@ final class CriticalAlertAlarmScheduler {
+ 
+     /// AlarmKit fixed alarms ring at a future wall-clock moment; a now/past
+     /// date schedules silently and never fires, so nudge it a couple seconds ahead.
+-    private static let immediateFireDelay: TimeInterval = 2
++    static let immediateFireDelay: TimeInterval = 2
+ 
+     /// Schedule an (effectively immediate) AlarmKit alarm for the alert.
+     /// Returns true if AlarmKit will handle it, so the caller skips the audio
+diff --git a/Trio/Sources/Services/Alerts/TrioAlertManager.swift b/Trio/Sources/Services/Alerts/TrioAlertManager.swift
+index 79039d3..7b95600 100644
+--- a/Trio/Sources/Services/Alerts/TrioAlertManager.swift
++++ b/Trio/Sources/Services/Alerts/TrioAlertManager.swift
+@@ -213,6 +213,49 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
+         }
+     }
+ 
++    /// Plays the alarm through the car when CarPlay is connected (see `CarAlarmAudio`).
++    /// Called after every snooze, mute and throttle check has passed.
++    private func playInCarIfNeeded(_ alert: Alert, muted: Bool) {
++        guard let soundName = alert.sound?.filename else { return }
++        Task { @MainActor in
++            if alarmScheduler == nil { alarmScheduler = CriticalAlertAlarmScheduler() }
++            let plan = CarAlarmAudio.plan(
++                level: alert.interruptionLevel,
++                hasSound: true,
++                muted: muted,
++                alarmKitAvailable: alarmScheduler?.isAuthorizedAndAvailable ?? false
++            )
++            guard plan != .none, await CarAlarmAudio.isConnected() else { return }
++
++            let taskName = "Car alarm audio"
++            var backgroundTask = startBackgroundTask(withName: taskName)
++            defer { endBackgroundTaskSafely(&backgroundTask, taskName: taskName) }
++
++            playInCar(soundNamed: soundName, alert: alert)
++            let burst = CriticalAlertAudioPlayer.burstDuration(forSoundNamed: soundName)
++            guard plan == .beforeAndAfterSystemAlarm else {
++                try? await Task.sleep(for: .seconds(burst))
++                return
++            }
++            // AlarmKit rings for one burst after its delay; add a second for it to end.
++            try? await Task.sleep(for: .seconds(CriticalAlertAlarmScheduler.immediateFireDelay + burst + 1))
++            guard await CarAlarmAudio.isConnected() else { return }
++            playInCar(soundNamed: soundName, alert: alert, isRepeat: true)
++            try? await Task.sleep(for: .seconds(burst))
++        }
++    }
++
++    @MainActor private func playInCar(soundNamed soundName: String, alert: Alert, isRepeat: Bool = false) {
++        // Dismissed or retracted in the meantime.
++        guard isAlertActive(identifier: alert.identifier) else { return }
++        // Neither a lesser alarm nor a repeat may cut off another alarm that is sounding.
++        if isRepeat || alert.interruptionLevel != .critical,
++           criticalAudioPlayer?.isPlaying == true, criticalAudioOwner != alert.identifier
++        { return }
++        info(.alerts, "Alert \(alert.identifier.value) playing through CarPlay")
++        playAudioFallback(soundNamed: soundName, for: alert.identifier)
++    }
++
+     @MainActor private func playAudioFallback(soundNamed soundName: String, for identifier: Alert.Identifier) {
+         if criticalAudioPlayer == nil { criticalAudioPlayer = CriticalAlertAudioPlayer() }
+         criticalAudioOwner = identifier
+@@ -300,6 +343,7 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
+         // fires (`alertDidFire`), not now — this is only their arm time.
+         if case .immediate = effective.trigger {
+             playCriticalAudioFallbackIfNeeded(effective, muted: muted)
++            playInCarIfNeeded(effective, muted: muted)
+         }
+     }
+ 
+@@ -648,7 +692,9 @@ extension BaseTrioAlertManager: TrioModalAlertResponder, TrioUserNotificationAle
+     }
+ 
+     func alertDidFire(_ alert: Alert) {
+-        playCriticalAudioFallbackIfNeeded(alert, muted: muter.shouldMute(at: Date()))
++        let muted = muter.shouldMute(at: Date())
++        playCriticalAudioFallbackIfNeeded(alert, muted: muted)
++        playInCarIfNeeded(alert, muted: muted)
+     }
+ 
+     func isAlertActive(identifier: Alert.Identifier) -> Bool {
+diff --git a/TrioTests/CarAlarmAudioTests.swift b/TrioTests/CarAlarmAudioTests.swift
+new file mode 100644
+index 0000000..04dadd4
+--- /dev/null
++++ b/TrioTests/CarAlarmAudioTests.swift
+@@ -0,0 +1,39 @@
++import LoopKit
++import Testing
++
++@testable import Trio
++
++@Suite("Trio Alerts: alarms in CarPlay") struct CarAlarmAudioTests {
++    private func plan(
++        _ level: Alert.InterruptionLevel,
++        hasSound: Bool = true,
++        muted: Bool = false,
++        alarmKit: Bool = true
++    ) -> CarAlarmAudio.Plan {
++        CarAlarmAudio.plan(level: level, hasSound: hasSound, muted: muted, alarmKitAvailable: alarmKit)
++    }
++
++    @Test("Critical alarms play around the AlarmKit alarm") func critical() {
++        #expect(plan(.critical) == .beforeAndAfterSystemAlarm)
++    }
++
++    @Test("Without AlarmKit the existing fallback plays, so nothing is added") func criticalFallback() {
++        #expect(plan(.critical, alarmKit: false) == .none)
++    }
++
++    @Test("Time-sensitive alarms play once, with or without AlarmKit") func timeSensitive() {
++        #expect(plan(.timeSensitive) == .once)
++        #expect(plan(.timeSensitive, alarmKit: false) == .once)
++    }
++
++    @Test("Informational alerts stay quiet") func informational() {
++        #expect(plan(.active) == .none)
++    }
++
++    @Test("Muted alarms and alarms with sound off stay quiet") func silent() {
++        for level in [Alert.InterruptionLevel.critical, .timeSensitive, .active] {
++            #expect(plan(level, hasSound: false) == .none)
++            #expect(plan(level, muted: true) == .none)
++        }
++    }
++}
