@@ -1,9 +1,9 @@
 diff --git a/Trio/Sources/Services/Alerts/CarAlarmAudio.swift b/Trio/Sources/Services/Alerts/CarAlarmAudio.swift
 new file mode 100644
-index 0000000..960c783
+index 0000000..f959fc2
 --- /dev/null
 +++ b/Trio/Sources/Services/Alerts/CarAlarmAudio.swift
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,114 @@
 +import AVFoundation
 +import Foundation
 +import LoopKit
@@ -41,13 +41,81 @@ index 0000000..960c783
 +        }
 +    }
 +
-+    /// Reads the audio route off the main thread, because the call can block.
-+    static func isConnected() async -> Bool {
++    /// How often, and how far apart, the route is read while the silent sound plays.
++    private static let probeAttempts = 5
++    private static let probeInterval: TimeInterval = 0.2
++
++    /// Whether audio from Trio would come out of the car.
++    ///
++    /// iOS often hides the CarPlay route from a background app until that app plays
++    /// audio, so when the route isn't visible this plays silence for up to a second
++    /// and looks again. The session mixes, so music and navigation carry on.
++    /// It is left active on purpose: deactivating it could stop an alarm that has
++    /// started in the meantime, and an idle mixing session affects nothing else.
++    ///
++    /// - Parameter alarmPlaying: an alarm is already playing, so the route is
++    ///   already visible and its audio session must not be touched.
++    static func isConnected(alarmPlaying: Bool) async -> Bool {
++        // Off the main thread, because audio session calls can block.
 +        await Task.detached(priority: .userInitiated) {
-+            let ports = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType)
-+            debug(.alerts, "Alarm audio route: \(ports.map(\.rawValue).joined(separator: ", "))")
-+            return ports.contains(.carAudio)
++            let session = AVAudioSession.sharedInstance()
++            if routesToCar(session) || alarmPlaying { return report(session) }
++            do {
++                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
++                try session.setActive(true, options: [])
++                let silence = try AVAudioPlayer(data: silentWAV())
++                silence.numberOfLoops = -1
++                silence.volume = 0
++                guard silence.play() else {
++                    warning(.alerts, "CarPlay check could not play its silent sound")
++                    return report(session)
++                }
++                defer { silence.stop() }
++                for _ in 0 ..< probeAttempts {
++                    try? await Task.sleep(for: .seconds(probeInterval))
++                    if routesToCar(session) { break }
++                }
++                return report(session)
++            } catch {
++                warning(.alerts, "CarPlay check failed", error: error)
++                return report(session)
++            }
 +        }.value
++    }
++
++    private static func routesToCar(_ session: AVAudioSession) -> Bool {
++        session.currentRoute.outputs.contains { $0.portType == .carAudio }
++    }
++
++    private static func report(_ session: AVAudioSession) -> Bool {
++        let connected = routesToCar(session)
++        let route = session.currentRoute.outputs.map(\.portType.rawValue).joined(separator: ", ")
++        info(.alerts, "CarPlay check for alarm: \(connected ? "connected" : "not connected"), audio route \(route)")
++        return connected
++    }
++
++    /// One second of silence: 8 kHz, 16-bit, mono.
++    static func silentWAV() -> Data {
++        let sampleRate: UInt32 = 8000
++        let byteCount = sampleRate * 2
++        var data = Data()
++        func append<T: FixedWidthInteger>(_ value: T) {
++            withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
++        }
++        data.append(contentsOf: Array("RIFF".utf8))
++        append(36 + byteCount)
++        data.append(contentsOf: Array("WAVEfmt ".utf8))
++        append(UInt32(16)) // format chunk size
++        append(UInt16(1)) // PCM
++        append(UInt16(1)) // mono
++        append(sampleRate)
++        append(byteCount) // bytes per second
++        append(UInt16(2)) // bytes per sample
++        append(UInt16(16)) // bits per sample
++        data.append(contentsOf: Array("data".utf8))
++        append(byteCount)
++        data.append(Data(count: Int(byteCount)))
++        return data
 +    }
 +}
 diff --git a/Trio/Sources/Services/Alerts/CriticalAlertAlarmScheduler.swift b/Trio/Sources/Services/Alerts/CriticalAlertAlarmScheduler.swift
@@ -64,10 +132,10 @@ index f7ab3b2..4abe061 100644
      /// Schedule an (effectively immediate) AlarmKit alarm for the alert.
      /// Returns true if AlarmKit will handle it, so the caller skips the audio
 diff --git a/Trio/Sources/Services/Alerts/TrioAlertManager.swift b/Trio/Sources/Services/Alerts/TrioAlertManager.swift
-index 79039d3..7b95600 100644
+index 79039d3..c2b56ab 100644
 --- a/Trio/Sources/Services/Alerts/TrioAlertManager.swift
 +++ b/Trio/Sources/Services/Alerts/TrioAlertManager.swift
-@@ -213,6 +213,49 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
+@@ -213,6 +213,50 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
          }
      }
  
@@ -83,12 +151,13 @@ index 79039d3..7b95600 100644
 +                muted: muted,
 +                alarmKitAvailable: alarmScheduler?.isAuthorizedAndAvailable ?? false
 +            )
-+            guard plan != .none, await CarAlarmAudio.isConnected() else { return }
++            guard plan != .none else { return }
 +
 +            let taskName = "Car alarm audio"
 +            var backgroundTask = startBackgroundTask(withName: taskName)
 +            defer { endBackgroundTaskSafely(&backgroundTask, taskName: taskName) }
 +
++            guard await CarAlarmAudio.isConnected(alarmPlaying: criticalAudioPlayer?.isPlaying == true) else { return }
 +            playInCar(soundNamed: soundName, alert: alert)
 +            let burst = CriticalAlertAudioPlayer.burstDuration(forSoundNamed: soundName)
 +            guard plan == .beforeAndAfterSystemAlarm else {
@@ -97,7 +166,7 @@ index 79039d3..7b95600 100644
 +            }
 +            // AlarmKit rings for one burst after its delay; add a second for it to end.
 +            try? await Task.sleep(for: .seconds(CriticalAlertAlarmScheduler.immediateFireDelay + burst + 1))
-+            guard await CarAlarmAudio.isConnected() else { return }
++            // The car was there seconds ago; checking again could only lose the repeat.
 +            playInCar(soundNamed: soundName, alert: alert, isRepeat: true)
 +            try? await Task.sleep(for: .seconds(burst))
 +        }
@@ -117,7 +186,7 @@ index 79039d3..7b95600 100644
      @MainActor private func playAudioFallback(soundNamed soundName: String, for identifier: Alert.Identifier) {
          if criticalAudioPlayer == nil { criticalAudioPlayer = CriticalAlertAudioPlayer() }
          criticalAudioOwner = identifier
-@@ -300,6 +343,7 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
+@@ -300,6 +344,7 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
          // fires (`alertDidFire`), not now — this is only their arm time.
          if case .immediate = effective.trigger {
              playCriticalAudioFallbackIfNeeded(effective, muted: muted)
@@ -125,7 +194,7 @@ index 79039d3..7b95600 100644
          }
      }
  
-@@ -648,7 +692,9 @@ extension BaseTrioAlertManager: TrioModalAlertResponder, TrioUserNotificationAle
+@@ -648,7 +693,9 @@ extension BaseTrioAlertManager: TrioModalAlertResponder, TrioUserNotificationAle
      }
  
      func alertDidFire(_ alert: Alert) {
@@ -138,10 +207,11 @@ index 79039d3..7b95600 100644
      func isAlertActive(identifier: Alert.Identifier) -> Bool {
 diff --git a/TrioTests/CarAlarmAudioTests.swift b/TrioTests/CarAlarmAudioTests.swift
 new file mode 100644
-index 0000000..04dadd4
+index 0000000..c159069
 --- /dev/null
 +++ b/TrioTests/CarAlarmAudioTests.swift
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,45 @@
++import AVFoundation
 +import LoopKit
 +import Testing
 +
@@ -172,6 +242,11 @@ index 0000000..04dadd4
 +
 +    @Test("Informational alerts stay quiet") func informational() {
 +        #expect(plan(.active) == .none)
++    }
++
++    @Test("The silent sound is a playable one-second file") func silentSound() throws {
++        let player = try AVAudioPlayer(data: CarAlarmAudio.silentWAV())
++        #expect(abs(player.duration - 1) < 0.01)
 +    }
 +
 +    @Test("Muted alarms and alarms with sound off stay quiet") func silent() {
